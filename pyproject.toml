@@ -5,7 +5,23 @@ description = "MCP server that gives AI code reviewers whole-repo context (Pytho
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+authors = [{ name = "VaibhavBansal26" }]
+keywords = ["mcp", "model-context-protocol", "code-review", "ai", "github", "call-graph", "python"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = ["mcp>=1.2.0"]
+
+[project.urls]
+Homepage = "https://github.com/VaibhavBansal26/review-context-mcp"
+Issues = "https://github.com/VaibhavBansal26/review-context-mcp/issues"
 
 [project.scripts]
 review-context-mcp = "review_context_mcp.server:main"

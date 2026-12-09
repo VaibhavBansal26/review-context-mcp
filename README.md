@@ -1,5 +1,9 @@
 # review-context-mcp
 
+<!-- mcp-name: io.github.VaibhavBansal26/review-context-mcp -->
+
+mcp-name: io.github.VaibhavBansal26/review-context-mcp
+
 An MCP server that gives an AI code reviewer **whole-repo context** and refuses to publish findings it cannot verify.
 
 The server runs no LLM. Your client's model reasons; the server supplies scoped context, enforces policy, and verifies every finding against the real diff and a static call graph. Python repos only (v0.1).

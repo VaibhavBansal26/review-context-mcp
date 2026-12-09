@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.VaibhavBansal26/review-context-mcp",
+  "description": "Whole-repo context and verified findings for AI code review of Python repos on GitHub.",
+  "repository": { "url": "https://github.com/VaibhavBansal26/review-context-mcp", "source": "github" },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "review-context-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}
