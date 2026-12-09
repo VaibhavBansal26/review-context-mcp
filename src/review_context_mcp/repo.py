@@ -52,11 +52,10 @@ def safe_ref(ref: str) -> str:
 
 
 def rev(repo: Path, ref: str) -> str:
-    return git(repo, "rev-parse", "--verify", "--quiet", safe_ref(ref) + "^{commit}").strip() or _bad(ref)
-
-
-def _bad(ref: str):
-    raise ReviewError(f"Cannot resolve ref '{ref}'. Fetch it first (git fetch) or pass a SHA.")
+    out = git(repo, "rev-parse", "--verify", "--quiet", safe_ref(ref) + "^{commit}", check=False).strip()
+    if not out:
+        raise ReviewError(f"Cannot resolve ref '{ref}'. Check the name, or `git fetch` it first (remote branches look like 'origin/main'), or pass a commit SHA.")
+    return out
 
 
 # ---- glob / policy ------------------------------------------------------

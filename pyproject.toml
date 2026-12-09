@@ -10,6 +10,12 @@ dependencies = ["mcp>=1.2.0"]
 [project.scripts]
 review-context-mcp = "review_context_mcp.server:main"
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

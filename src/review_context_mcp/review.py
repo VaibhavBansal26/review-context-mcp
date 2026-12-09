@@ -206,7 +206,7 @@ def blast_radius(repo, base: str, head: str, store: Store, pol: Policy) -> dict:
         "base": mb[:10], "head": head_sha[:10], "index": stats,
         "changed_files": [{"path": p, "status": d.status, "lines_changed": d.added + d.deleted, "ranges": d.touch[:CAP]} for p, d in list(in_scope.items())[:100]],
         "out_of_scope_files": out_of_scope[:CAP],
-        "api_changes": list(api_changes.values()) and [{"symbol": q, **i} for q, i in api_changes.items()][:CAP],
+        "api_changes": [{"symbol": q, **i} for q, i in api_changes.items()][:CAP],
         "modified_symbols": modified[:CAP],
         "impacted_modules": {"changed": changed_modules, "dependents": dict(sorted(dependents.items(), key=lambda kv: -kv[1])[:CAP])},
         "tests_referencing_changes": tests[:CAP],

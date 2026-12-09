@@ -47,7 +47,9 @@ class Store:
     def __init__(self, repo: Path):
         path = store_path(repo)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=30)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
 
