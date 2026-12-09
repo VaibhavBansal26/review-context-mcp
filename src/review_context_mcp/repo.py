@@ -12,7 +12,8 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .parser import parse_source
+from .parser import TS_EXTS, parse_source
+from .parser_ts import INSTALL_HINT
 from .store import Store
 
 MAX_FILE_BYTES = 1_000_000
@@ -96,6 +97,8 @@ class Policy:
     gh_request_changes: bool = True   # allow REQUEST_CHANGES when a verified blocking finding exists
     gh_approve: bool = False          # allow APPROVE on clean light reviews (off by default)
     gh_post_clean: bool = False       # post a review even when there is nothing to say
+    checks: dict = field(default_factory=dict)   # name -> {command, parser, kind, timeout, ...}; run only if the operator opts in
+    jira: dict = field(default_factory=dict)     # {project_keys, require_ticket}
 
     def in_scope(self, path: str) -> bool:
         return matches(path, self.include) and not matches(path, self.ignore)
@@ -104,14 +107,27 @@ class Policy:
         return self.__dict__.copy()
 
 
-def load_policy(repo: Path) -> Policy:
+def load_policy(repo: Path, ref: str | None = None) -> Policy:
+    """Load .review/policy.toml from the working tree, or from commit `ref` when given.
+
+    Reviews load it from the base branch tip so a pull request cannot rewrite the rules (scope, blocking categories,
+    check commands) that are used to judge it. A policy that does not exist at `ref` means defaults."""
     pol = Policy()
-    f = repo / ".review" / "policy.toml"
-    if not f.is_file():
-        return pol
+    if ref is None:
+        f = repo / ".review" / "policy.toml"
+        if not f.is_file():
+            return pol
+        try:
+            text = f.read_text()
+        except OSError as e:
+            raise ReviewError(f".review/policy.toml is invalid: {e}")
+    else:
+        text = git(repo, "show", f"{ref}:.review/policy.toml", check=False)
+        if not text:
+            return pol
     try:
-        d = tomllib.loads(f.read_text())
-    except (tomllib.TOMLDecodeError, OSError) as e:
+        d = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
         raise ReviewError(f".review/policy.toml is invalid: {e}")
     s, r, a, ix = d.get("scope", {}), d.get("rules", {}), d.get("auto_approve", {}), d.get("index", {})
     pol.include = s.get("include", pol.include)
@@ -126,7 +142,43 @@ def load_policy(repo: Path) -> Policy:
     pol.gh_request_changes = bool(gh.get("request_changes", pol.gh_request_changes))
     pol.gh_approve = bool(gh.get("approve", pol.gh_approve))
     pol.gh_post_clean = bool(gh.get("post_clean_reviews", pol.gh_post_clean))
+    pol.checks = _parse_checks(d.get("checks", {}))
+    pol.jira = _parse_jira(d.get("jira", {}))
     return pol
+
+
+CHECK_PARSERS = {"ruff", "eslint", "sarif", "junit", "exit_code"}
+CHECK_KINDS = {"test", "lint", "security"}
+
+
+def _parse_checks(raw: dict) -> dict:
+    out = {}
+    for name, c in (raw or {}).items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", name):
+            raise ReviewError(f"[checks.{name}] has an invalid name: use letters, digits, '_', '-', '.'")
+        cmd = c.get("command")
+        if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+            raise ReviewError(f"[checks.{name}] command must be a list of strings (an argv, no shell), e.g. [\"ruff\", \"check\", \"--output-format=json\"]")
+        parser = c.get("parser", "exit_code")
+        kind = c.get("kind", "lint")
+        if parser not in CHECK_PARSERS or kind not in CHECK_KINDS:
+            raise ReviewError(f"[checks.{name}] parser must be one of {sorted(CHECK_PARSERS)} and kind one of {sorted(CHECK_KINDS)}")
+        out[name] = {"command": cmd, "parser": parser, "kind": kind, "timeout": min(int(c.get("timeout", 300)), 1800),
+                     "output_file": c.get("output_file"), "env": [str(e) for e in c.get("env", [])],
+                     "ok_exit_codes": [int(x) for x in c.get("ok_exit_codes", [0])]}
+    return out
+
+
+def _parse_jira(raw: dict) -> dict:
+    if not raw:
+        return {}
+    keys = [str(k).upper() for k in raw.get("project_keys", [])]
+    if any(not re.fullmatch(r"[A-Z][A-Z0-9_]{1,15}", k) for k in keys):
+        raise ReviewError("[jira] project_keys must look like ['PAY', 'CORE']")
+    field_ = raw.get("acceptance_field")
+    if field_ is not None and not re.fullmatch(r"customfield_\d{3,8}", str(field_)):
+        raise ReviewError("[jira] acceptance_field must look like 'customfield_10042'")
+    return {"project_keys": keys, "require_ticket": bool(raw.get("require_ticket", False)), "acceptance_field": field_}
 
 
 # ---- CODEOWNERS ----------------------------------------------------------
@@ -175,7 +227,8 @@ def is_test_path(rel: str) -> bool:
     parts = rel.split("/")
     name = parts[-1]
     return (any(p in ("tests", "test", "testing") for p in parts[:-1])
-            or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py")
+            or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+            or any(p == "__tests__" for p in parts[:-1]) or bool(re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", name)))
 
 
 def list_py_files(repo: Path) -> list[str]:
@@ -183,10 +236,23 @@ def list_py_files(repo: Path) -> list[str]:
     return sorted({p for p in out.split("\0") if p and (repo / p).is_file()})
 
 
+def list_ts_files(repo: Path) -> list[str]:
+    out = git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *[f"*{e}" for e in TS_EXTS])
+    return sorted({p for p in out.split("\0") if p and (repo / p).is_file()})
+
+
+def list_source_files(repo: Path, pol: Policy | None = None) -> tuple[list[str], list[str]]:
+    """(files to index, TypeScript/JavaScript files skipped because the optional parser is not installed)."""
+    py = list_py_files(repo)
+    ts = [p for p in list_ts_files(repo) if pol is None or pol.in_scope(p)]
+    from .parser_ts import available
+    return (sorted(py + ts), []) if available() else (py, ts)
+
+
 def index_repo(repo: Path, store: Store, pol: Policy, force: bool = False) -> dict:
     db = store.db
     existing = {r["path"]: (r["sha"], r["module"]) for r in db.execute("SELECT path, sha, module FROM files")}
-    current = list_py_files(repo)
+    current, skipped_ts = list_source_files(repo, pol)
     parsed_n = unchanged = errors = 0
     for rel in current:
         module = module_of(rel, pol.module_depth)
@@ -223,4 +289,5 @@ def index_repo(repo: Path, store: Store, pol: Policy, force: bool = False) -> di
     store.set_meta("module_depth", str(pol.module_depth))
     db.commit()
     return {"files_total": len(current), "parsed": parsed_n, "unchanged": unchanged,
-            "removed": len(removed), "parse_errors": errors}
+            "removed": len(removed), "parse_errors": errors,
+            **({"typescript_files_skipped": len(skipped_ts), "hint": INSTALL_HINT} if skipped_ts else {})}

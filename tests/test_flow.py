@@ -147,6 +147,7 @@ def test_blocking_needs_verification_and_policy_category(base_repo, ctx):
 
 def test_custom_policy_can_make_other_category_blocking(base_repo):
     sig_change(base_repo)
+    base_repo.git("checkout", "-q", "main")
     base_repo.write(".review/policy.toml", '[rules]\nblocking = ["api_contract_break", "design"]\nmax_inline_comments = 1\n')
     base_repo.commit("policy")
     base_repo.git("checkout", "-q", "feature")
@@ -217,8 +218,10 @@ def test_publish_caps_inline_and_is_idempotent(base_repo, ctx):
     body = "def total(items, tax_rate):\n    return 1\n\n\n" + "".join(f"def extra{i}(x):\n    return x + {i}\n\n\n" for i in range(5))
     base_repo.write("app/billing/invoice.py", body + "def helper(x):\n    return x\n")
     base_repo.commit()
+    base_repo.git("checkout", "-q", "main")
     base_repo.write(".review/policy.toml", "[rules]\nmax_inline_comments = 2\n")
     base_repo.commit("pol")
+    base_repo.git("checkout", "-q", "feature")
     path, store, pol, br = ctx()
     rid = br["review_id"]
     lines = (path / "app/billing/invoice.py").read_text().splitlines()

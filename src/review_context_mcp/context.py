@@ -4,14 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 
-from .repo import Policy, ReviewError, git, list_py_files, load_codeowners, owners_of
+from .repo import Policy, ReviewError, git, list_source_files, load_codeowners, owners_of
+from .parser_ts import INSTALL_HINT
 from .review import CAP, Graph
 from .store import Store
 
 
 def index_status(repo, store: Store, pol: Policy) -> dict:
     g = Graph(store)
-    on_disk = list_py_files(repo)
+    on_disk, skipped_ts = list_source_files(repo, pol)
     stale = []
     for rel in on_disk:
         row = g.files.get(rel)
@@ -32,7 +33,8 @@ def index_status(repo, store: Store, pol: Policy) -> dict:
         "files": len(g.files), "stale_or_unindexed_files": stale[:CAP], "stale_count": len(stale), "deleted_since_index": len(missing),
         "parse_errors": [{"file": p, "error": f["error"]} for p, f in g.files.items() if f["error"]][:CAP],
         "modules": sorted(modules.values(), key=lambda m: m["module"]),
-        "hint": None if g.files and not stale and not missing else "Run review_index_repo (incremental, only changed files are re-parsed).",
+        "typescript_files_skipped": len(skipped_ts),
+        "hint": (INSTALL_HINT if skipped_ts else None) or (None if g.files and not stale and not missing else "Run review_index_repo (incremental, only changed files are re-parsed)."),
     }
 
 
