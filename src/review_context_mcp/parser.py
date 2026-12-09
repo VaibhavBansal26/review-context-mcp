@@ -5,6 +5,9 @@ import ast
 from dataclasses import dataclass, field
 
 
+TS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+
+
 @dataclass
 class Symbol:
     qualname: str
@@ -38,15 +41,20 @@ def dotted_name(rel_path: str) -> str:
     if len(parts) > 1 and parts[0] == "src":
         parts = parts[1:]
     last = parts[-1]
-    if last.endswith(".py"):
-        last = last[:-3]
+    for ext in (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
+        if last.endswith(ext):
+            last = last[:-len(ext)]
+            break
     parts[-1] = last
-    if parts[-1] == "__init__":
+    if parts[-1] in ("__init__", "index"):
         parts = parts[:-1]
     return ".".join(p for p in parts if p)
 
 
 def parse_source(source: str, rel_path: str) -> Parsed:
+    if rel_path.endswith(TS_EXTS):
+        from .parser_ts import parse_ts
+        return parse_ts(source, rel_path)
     dotted = dotted_name(rel_path)
     try:
         tree = ast.parse(source)

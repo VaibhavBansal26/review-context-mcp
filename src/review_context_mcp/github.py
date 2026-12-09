@@ -134,7 +134,7 @@ def post_review(repo: Path, store: Store, pol: Policy, review_id: str, pr_number
 
     if built["mode"] == "skip":
         return {"posted": False, "dry_run": dry_run, "reason": "Review mode is 'skip': nothing in scope changed. Nothing to post."}
-    if not built["new_fingerprints"] and not (built["decision"] == "approve" and pol.gh_post_clean):
+    if not built["new_fingerprints"] and not built["blocking_checks"] and not built["requirement_gaps"] and not (built["decision"] == "approve" and pol.gh_post_clean):
         why = "No new findings to post." if built["counts"]["blocking"] + built["counts"]["advisory"] + built["counts"]["nits"] else \
             "No findings and policy github.post_clean_reviews is false, so staying quiet."
         return {"posted": False, "dry_run": dry_run, "reason": why, "decision": built["decision"]}
@@ -152,7 +152,7 @@ def post_review(repo: Path, store: Store, pol: Policy, review_id: str, pr_number
                           "The PR has new commits: run review_get_blast_radius again on the new head before posting.")
 
     event = _event(built["decision"], pol)
-    fp_hash = hashlib.sha1(",".join(sorted(built["new_fingerprints"])).encode()).hexdigest()[:8]
+    fp_hash = hashlib.sha1(",".join(sorted(built["new_fingerprints"]) + sorted("check:" + n for n in built["blocking_checks"]) + [f"gaps:{built['requirement_gaps']}"] * bool(built["requirement_gaps"])).encode()).hexdigest()[:8]
     marker = f"<!-- review-context-mcp:{review_id}:{fp_hash} -->"
     body = built["summary_markdown"]
     if len(body) > MAX_BODY:

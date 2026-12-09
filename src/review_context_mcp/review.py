@@ -6,12 +6,15 @@ import json
 import re
 from dataclasses import dataclass
 
-from .parser import parse_source
-from .repo import (Policy, ReviewError, git, index_repo, load_codeowners, matches, owners_of, rev)
+from .checks import blocking_failures
+from .tickets import missing_required_ticket, requirement_gaps
+from .parser import TS_EXTS, parse_source
+from .repo import (Policy, ReviewError, git, index_repo, load_codeowners, load_policy, matches, owners_of, rev)
 from .store import Store
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 CAP = 20
+SRC_EXTS = (".py", *TS_EXTS)
 
 
 # ---- graph over the stored index -------------------------------------------
@@ -113,6 +116,9 @@ def blast_radius(repo, base: str, head: str, store: Store, pol: Policy) -> dict:
     if git(repo, "status", "--porcelain", "--untracked-files=no").strip():
         raise ReviewError("The working tree has uncommitted changes to tracked files. Commit or stash them so the index matches the reviewed commit.")
     mb = git(repo, "merge-base", base_sha, head_sha).strip() or base_sha
+    # Rules come from the base branch tip (already merged, so trusted), never from the PR under review: otherwise a
+    # PR could widen its own ignore globs, drop blocking categories or inject check commands.
+    pol = load_policy(repo, base_sha)
 
     stats = index_repo(repo, store, pol)
     g = Graph(store)
@@ -125,7 +131,7 @@ def blast_radius(repo, base: str, head: str, store: Store, pol: Policy) -> dict:
     api_changes: dict[str, dict] = {}
     modified: list[dict] = []
     for path, d in in_scope.items():
-        if not (path.endswith(".py") or (d.old_path or "").endswith(".py")):
+        if not (path.endswith(SRC_EXTS) or (d.old_path or "").endswith(SRC_EXTS)):
             continue
         base_syms = {}
         old = d.old_path or path
@@ -198,6 +204,10 @@ def blast_radius(repo, base: str, head: str, store: Store, pol: Policy) -> dict:
         "api_changes": {q: {k: v for k, v in i.items() if k != "callers"} for q, i in api_changes.items()},
         "policy": pol.as_dict(),
     }
+    prev = store.db.execute("SELECT data FROM reviews WHERE review_id=?", (review_id,)).fetchone()
+    if prev:  # same base+head re-analysed: keep check results and ticket coverage already collected
+        old = json.loads(prev["data"])
+        data.update({k: old[k] for k in ("checks", "requirements") if k in old})
     store.db.execute("INSERT INTO reviews(review_id,base,head,data) VALUES(?,?,?,?) ON CONFLICT(review_id) DO UPDATE SET data=excluded.data",
                      (review_id, mb, head_sha, json.dumps(data)))
     store.db.commit()
@@ -310,8 +320,33 @@ def submit_finding(repo, store: Store, a: dict) -> dict:
         elif a["category"] not in pol.blocking:
             severity, downgraded = "advisory", f"Category '{a['category']}' is not blocking-eligible under policy (blocking: {pol.blocking})."
 
+    res = insert_finding(store, g, a["review_id"], file, ls, le, a["quote"], a["category"], severity,
+                         a["message"], {"type": claim, "symbol": symbol}, evidence, downgraded, requested=a["severity"])
+    if res.get("suppressed"):
+        return res
+    return {"accepted": True, "fingerprint": res["fingerprint"], "severity": severity, "downgraded_reason": downgraded, "evidence": evidence}
+
+
+def line_text(repo, head: str, file: str, ls: int, le: int) -> str:
+    """Exact text of lines ls..le of `file` at commit `head` ('' if unreadable), capped for use as a quote."""
+    text = git(repo, "show", f"{head}:{file}", check=False)
+    lines = text.splitlines()
+    if not text or le > len(lines) or ls < 1:
+        return ""
+    return "\n".join(lines[ls - 1:le])[:2000]
+
+
+def insert_finding(store: Store, g: "Graph", review_id: str, file: str, ls: int, le: int, quote: str, category: str,
+                   severity: str, message: str, claim: dict, evidence: dict, downgraded: str | None = None,
+                   requested: str | None = None, fp_extra: str = "") -> dict:
+    """Store an already-verified finding. Returns {'suppressed': True, ...} for duplicates of published/dismissed ones.
+
+    The fingerprint depends on file, enclosing symbol, category and quoted text (not line numbers), so it is stable
+    across pushes. fp_extra lets tool findings on one line stay distinct per rule."""
+    q = norm(quote)
     enc = _enclosing(g, file, ls)
-    fp = hashlib.sha1("|".join([file, enc, a["category"], q]).encode()).hexdigest()[:16]
+    seed = [file, enc, category, q] + ([fp_extra] if fp_extra else [])
+    fp = hashlib.sha1("|".join(seed).encode()).hexdigest()[:16]
     prev = store.db.execute("SELECT * FROM findings WHERE fingerprint=?", (fp,)).fetchone()
     if prev and prev["status"] in ("published", "dismissed"):
         return {"accepted": False, "suppressed": True, "fingerprint": fp, "reason": f"Duplicate of a finding already {prev['status']}.",
@@ -320,10 +355,9 @@ def submit_finding(repo, store: Store, a: dict) -> dict:
         "INSERT INTO findings(fingerprint,review_id,file,line_start,line_end,category,severity,requested_severity,message,quote,claim,evidence,status,downgraded_reason)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'accepted',?) ON CONFLICT(fingerprint) DO UPDATE SET review_id=excluded.review_id,"
         " line_start=excluded.line_start,line_end=excluded.line_end,severity=excluded.severity,message=excluded.message,evidence=excluded.evidence,downgraded_reason=excluded.downgraded_reason",
-        (fp, a["review_id"], file, ls, le, a["category"], severity, a["severity"], a["message"], q,
-         json.dumps({"type": claim, "symbol": symbol}), json.dumps(evidence), downgraded))
+        (fp, review_id, file, ls, le, category, severity, requested or severity, message, q, json.dumps(claim), json.dumps(evidence), downgraded))
     store.db.commit()
-    return {"accepted": True, "fingerprint": fp, "severity": severity, "downgraded_reason": downgraded, "evidence": evidence}
+    return {"accepted": True, "fingerprint": fp}
 
 
 def mark_published(store: Store, fingerprints: list[str]) -> None:
@@ -342,6 +376,36 @@ def dismiss(store: Store, fingerprint: str, reason: str) -> dict:
 
 # ---- publish --------------------------------------------------------------------
 
+def _requirements_md(reqs: dict, no_ticket: bool) -> list[str]:
+    out: list[str] = []
+    if no_ticket:
+        out.append("\n**No ticket reference found.** This repository requires a ticket key (for example `PAY-123`) in the commit messages.")
+    for key, r in reqs.items():
+        total = len(r["covered"]) + len(r["partial"]) + len(r["not_covered"]) + len(r["not_checked"])
+        if not total:
+            continue
+        out.append(f"\n### Requirements: [{key}]({r['url']}) ({len(r['covered'])}/{total} covered)")
+        for c in r["covered"]:
+            ev = r["coverage"][c["id"]]["evidence"][0]
+            out.append(f"- {c['id']} covered (`{ev['file']}:{ev['line_start']}`): {c['text']}")
+        for c in r["partial"]:
+            out.append(f"- {c['id']} **partly covered**: {c['text']}")
+        for c in r["not_covered"]:
+            out.append(f"- {c['id']} **no evidence found in this change** (not proven missing; please confirm): {c['text']}")
+        for c in r["not_checked"]:
+            out.append(f"- {c['id']} not checked: {c['text']}")
+    return out
+
+
+def _check_line(data: dict) -> str:
+    parts = []
+    for n, c in (data.get("checks") or {}).items():
+        st = c.get("status")
+        mark = {"passed": "passed", "failed": "FAILED", "findings": f"{c.get('on_changed_lines', 0)} on changed lines"}.get(st, "inconclusive (not blocking)")
+        parts.append(f"`{n}` {mark}")
+    return ", ".join(parts)
+
+
 def publish(store: Store, review_id: str, mark: bool = True) -> dict:
     row = store.db.execute("SELECT * FROM reviews WHERE review_id=?", (review_id,)).fetchone()
     if not row:
@@ -355,7 +419,12 @@ def publish(store: Store, review_id: str, mark: bool = True) -> dict:
     blocking = [f for f in fs if f["severity"] == "blocking"]
     adv = [f for f in fs if f["severity"] == "advisory"]
     nits = [f for f in fs if f["severity"] == "nit"]
-    decision = "request_changes" if blocking else ("comment" if (adv or nits) else "approve")
+    failed_checks = blocking_failures(data, pol)
+    reqs = requirement_gaps(data)
+    open_reqs = sum(len(r["not_covered"]) + len(r["partial"]) for r in reqs.values())
+    no_ticket = missing_required_ticket(data, pol)
+    # Requirement gaps and a missing ticket are never blocking (absence cannot be proven by quoting), but they stop an auto-approve.
+    decision = "request_changes" if (blocking or failed_checks) else ("comment" if (adv or nits or open_reqs or no_ticket) else "approve")
 
     inline_src = [f for f in new if f["severity"] in ("blocking", "advisory")]
     inline_src.sort(key=lambda f: 0 if f["severity"] == "blocking" else 1)
@@ -368,7 +437,15 @@ def publish(store: Store, review_id: str, mark: bool = True) -> dict:
     body = [f"## Review: {decision.replace('_', ' ')}", f"Mode: **{data['mode']}** | Scope: {len(data['files'])} file(s)"]
     if blocking:
         body.append(f"\n**{len(blocking)} blocking issue(s)**, each verified against the code graph.")
-    if not fs:
+    for c in failed_checks:
+        detail = f"{c.get('failed_count')} failing test(s): " + ", ".join(f"`{t}`" for t in (c.get("failed_tests") or [])[:5]) if c.get("failed_count") \
+            else f"exit code {c.get('exit_code')}"
+        body.append(f"\n**Check `{c['name']}` failed** ({detail}). It is configured as blocking in the base branch policy.")
+    summary = _check_line(data)
+    if summary:
+        body.append("\nChecks: " + summary)
+    body += _requirements_md(reqs, no_ticket)
+    if not fs and not failed_checks and not open_reqs and not no_ticket:
         body.append("\nNo issues found within scope.")
     if overflow:
         body.append("\n### More suggestions")
@@ -382,6 +459,8 @@ def publish(store: Store, review_id: str, mark: bool = True) -> dict:
         mark_published(store, [f["fingerprint"] for f in new])
     return {"review_id": review_id, "decision": decision, "posted_to_scm": False, "mode": data["mode"], "head": data["head"],
             "new_fingerprints": [f["fingerprint"] for f in new],
+            "blocking_checks": [c["name"] for c in failed_checks],
+            "requirement_gaps": open_reqs + (1 if no_ticket else 0),
             "summary_markdown": "\n".join(body), "inline_comments": comments,
             "counts": {"blocking": len(blocking), "advisory": len(adv), "nits": len(nits), "new_this_publish": len(new)},
             "note": "Nothing was posted. Send summary_markdown and inline_comments with your SCM client (e.g. GitHub 'create a review')."}
