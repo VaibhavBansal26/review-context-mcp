@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
-from . import context, review
+from . import context, github, review
 from .repo import ReviewError, index_repo, load_policy, resolve_repo
 from .store import Store
 
@@ -126,6 +126,33 @@ def review_publish(repo_path: RepoPath, review_id: str) -> dict:
     This server does not post to GitHub/GitLab; send the returned payload with your SCM client."""
     with session(repo_path) as (repo, store, pol):
         return review.publish(store, review_id)
+
+
+@mcp.tool(name="review_prepare_pr", annotations={"title": "Prepare PR Worktree", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True})
+def review_prepare_pr(repo_path: RepoPath, pr_number: Annotated[int, Field(ge=1, description="GitHub pull request number")]) -> dict:
+    """Fetch a GitHub PR into its own git worktree (outside your checkout) so it can be reviewed without touching your working tree.
+
+    Returns the worktree path plus the base and head to pass to review_get_blast_radius. Each PR gets its own worktree and index,
+    so several PRs, repos and reviewers can be handled in parallel. Uses the repo's `origin` remote (github.com only) and your `gh` login."""
+    with session(repo_path) as (repo, store, pol):
+        return github.prepare_pr(repo, pr_number)
+
+
+@mcp.tool(name="review_post_to_github", annotations={"title": "Post Review to GitHub", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True})
+def review_post_to_github(
+    repo_path: RepoPath,
+    review_id: str,
+    pr_number: Annotated[int | None, Field(ge=1, description="PR number; omit to auto-detect when exactly one open PR contains the head commit")] = None,
+    dry_run: Annotated[bool, Field(description="Default true: only show what would be posted. Set false ONLY after the user approves the preview.")] = True,
+) -> dict:
+    """Post the consolidated review to the GitHub PR as ONE review (summary + capped inline comments).
+
+    Posts to the repo named by the local `origin` remote only. Safe by default: dry_run=true shows the exact payload.
+    Stays quiet (posts nothing) for skip-mode reviews, clean reviews, and findings that were already posted. Refuses if the PR has
+    new commits since the review. REQUEST_CHANGES is used only for verified blocking findings and can be disabled in policy
+    ([github] request_changes = false); APPROVE is never sent unless policy allows it. Identical reviews are not posted twice."""
+    with session(repo_path) as (repo, store, pol):
+        return github.post_review(repo, store, pol, review_id, pr_number, dry_run)
 
 
 def main() -> None:

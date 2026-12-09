@@ -93,6 +93,9 @@ class Policy:
     auto_approve_max_lines: int = 50
     light_max_lines: int = 20
     module_depth: int = 2
+    gh_request_changes: bool = True   # allow REQUEST_CHANGES when a verified blocking finding exists
+    gh_approve: bool = False          # allow APPROVE on clean light reviews (off by default)
+    gh_post_clean: bool = False       # post a review even when there is nothing to say
 
     def in_scope(self, path: str) -> bool:
         return matches(path, self.include) and not matches(path, self.ignore)
@@ -119,6 +122,10 @@ def load_policy(repo: Path) -> Policy:
     pol.auto_approve_paths = a.get("paths", pol.auto_approve_paths)
     pol.auto_approve_max_lines = int(a.get("max_lines", pol.auto_approve_max_lines))
     pol.module_depth = int(ix.get("module_depth", pol.module_depth))
+    gh = d.get("github", {})
+    pol.gh_request_changes = bool(gh.get("request_changes", pol.gh_request_changes))
+    pol.gh_approve = bool(gh.get("approve", pol.gh_approve))
+    pol.gh_post_clean = bool(gh.get("post_clean_reviews", pol.gh_post_clean))
     return pol
 
 

@@ -237,7 +237,8 @@ def _enclosing(g: Graph, file: str, line: int) -> str:
 def submit_finding(repo, store: Store, a: dict) -> dict:
     row = store.db.execute("SELECT * FROM reviews WHERE review_id=?", (a["review_id"],)).fetchone()
     if not row:
-        raise ReviewError(f"Unknown review_id '{a['review_id']}'. Call review_get_blast_radius first to create it.")
+        raise ReviewError(f"Unknown review_id '{a['review_id']}' for this repo_path. Reviews are stored per repo_path: use the exact repo_path you passed to "
+                          "review_get_blast_radius (for PR reviews that is the worktree_path from review_prepare_pr), or call review_get_blast_radius first.")
     data = json.loads(row["data"])
     pol = Policy(**data["policy"])
     file, ls, le = a["file"], a["line_start"], a["line_end"]
@@ -325,6 +326,12 @@ def submit_finding(repo, store: Store, a: dict) -> dict:
     return {"accepted": True, "fingerprint": fp, "severity": severity, "downgraded_reason": downgraded, "evidence": evidence}
 
 
+def mark_published(store: Store, fingerprints: list[str]) -> None:
+    for fp in fingerprints:
+        store.db.execute("UPDATE findings SET status='published' WHERE fingerprint=?", (fp,))
+    store.db.commit()
+
+
 def dismiss(store: Store, fingerprint: str, reason: str) -> dict:
     cur = store.db.execute("UPDATE findings SET status='dismissed', dismiss_reason=? WHERE fingerprint=?", (reason, fingerprint))
     store.db.commit()
@@ -335,10 +342,11 @@ def dismiss(store: Store, fingerprint: str, reason: str) -> dict:
 
 # ---- publish --------------------------------------------------------------------
 
-def publish(store: Store, review_id: str) -> dict:
+def publish(store: Store, review_id: str, mark: bool = True) -> dict:
     row = store.db.execute("SELECT * FROM reviews WHERE review_id=?", (review_id,)).fetchone()
     if not row:
-        raise ReviewError(f"Unknown review_id '{review_id}'.")
+        raise ReviewError(f"Unknown review_id '{review_id}' for this repo_path. Use the same repo_path you passed to review_get_blast_radius "
+                          "(for PR reviews, the worktree_path from review_prepare_pr).")
     data = json.loads(row["data"])
     pol = Policy(**data["policy"])
     fs = [dict(r) for r in store.db.execute(
@@ -370,10 +378,10 @@ def publish(store: Store, review_id: str) -> dict:
         body.append("\n<details><summary>Nits</summary>\n")
         body += [f"- `{f['file']}:{f['line_start']}`: {f['message']}" for f in new_nits]
         body.append("\n</details>")
-    for f in new:
-        store.db.execute("UPDATE findings SET status='published' WHERE fingerprint=?", (f["fingerprint"],))
-    store.db.commit()
-    return {"review_id": review_id, "decision": decision, "posted_to_scm": False,
+    if mark:
+        mark_published(store, [f["fingerprint"] for f in new])
+    return {"review_id": review_id, "decision": decision, "posted_to_scm": False, "mode": data["mode"], "head": data["head"],
+            "new_fingerprints": [f["fingerprint"] for f in new],
             "summary_markdown": "\n".join(body), "inline_comments": comments,
             "counts": {"blocking": len(blocking), "advisory": len(adv), "nits": len(nits), "new_this_publish": len(new)},
             "note": "Nothing was posted. Send summary_markdown and inline_comments with your SCM client (e.g. GitHub 'create a review')."}

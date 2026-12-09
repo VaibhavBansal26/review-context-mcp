@@ -25,7 +25,15 @@ Rejections say how to fix the submission. **Only a verified claim in a policy bl
 
 ## Tools
 
-`review_index_repo` · `review_index_status` · `review_get_module_context` · `review_get_blast_radius` · `review_submit_finding` · `review_dismiss_finding` · `review_publish`
+`review_index_repo` · `review_index_status` · `review_get_module_context` · `review_get_blast_radius` · `review_submit_finding` · `review_dismiss_finding` · `review_publish` · `review_prepare_pr` · `review_post_to_github`
+
+## GitHub (parallel PRs, one consolidated review)
+
+- `review_prepare_pr(repo_path, pr_number)` fetches the PR into its **own worktree and index** (outside your checkout), so several PRs and repos can be reviewed at once. Use the returned `worktree_path` as `repo_path` for every later call.
+- `review_post_to_github(..., dry_run=true)` previews the exact review. Posting needs `dry_run=false`, which the model should only set after you approve.
+- It posts to the repo named by the local `origin` remote only (never model input), using your `gh` login or `GITHUB_TOKEN`.
+- It stays quiet for skip-mode, clean, and already-posted reviews, refuses if the PR has new commits since the review, and never posts the same review twice.
+- `REQUEST_CHANGES` is sent only for verified blocking findings (disable with `[github] request_changes = false`). `APPROVE` is never sent unless policy allows it. GitHub rejects `REQUEST_CHANGES` on your own PR; the server then falls back to a comment, keeping the inline comments, and says why.
 
 ## Policy (`.review/policy.toml`, optional)
 
@@ -41,6 +49,10 @@ paths = ["docs/**", "**/*.md"]
 max_lines = 50
 [index]
 module_depth = 2
+[github]
+request_changes = true      # REQUEST_CHANGES only for verified blocking findings
+approve = false             # never auto-approve unless you opt in
+post_clean_reviews = false  # stay quiet when there is nothing to say
 ```
 
 ## Install (local, stdio)
@@ -56,7 +68,8 @@ The index is stored outside your repo in `~/.review-context-mcp` (override with 
 
 - The call graph is static. Calls on instance variables (`obj.method()`), reflection, dynamic imports and re-exports through `__init__` are not resolved, so a claim can be missed but a verified one is real. `unused_symbol` is conservative for the same reason.
 - Verification proves findings point at real code and real call sites. It cannot prove a judgement call is right.
-- The repo must be checked out at `head` with a clean tree. Nothing is posted to GitHub/GitLab/Jira yet; `review_publish` returns the payload.
+- The repo must be checked out at `head` with a clean tree (`review_prepare_pr` does this in a worktree). GitHub only; GitLab and Jira are not supported yet.
+- Reviews are stored per `repo_path`; use the same path for every call of one review.
 - Only `breaks_callers` can currently justify blocking. Test, linter and security-scanner evidence are the next checkers to add.
 
 ## Test
@@ -64,4 +77,6 @@ The index is stored outside your repo in `~/.review-context-mcp` (override with 
 ```bash
 .venv/bin/python tests/e2e.py        # fixture repo, real MCP server over stdio
 .venv/bin/python tests/realworld.py  # indexes a 124-file real codebase
+.venv/bin/python -m pytest -q          # 87 tests
+RCM_LIVE_POST=1 python tests/live_github.py <clone> <pr>  # real PR, posts a review
 ```
